@@ -202,3 +202,31 @@ def cut_transaction(s, me):
 def too_long(s, me):
     """More than 1232 bytes"""
     return s.sign([memo(b'x' * 1200)], [me]), {'never_lands': True}
+
+
+@case
+def token_account_alone(s, me):
+    """Lamports to a token account, in a transaction that doesn't name the token program"""
+    mint, mine = key('token_account_alone mint'), key('token_account_alone mine')
+    s.do([
+        create(me.pubkey(), mint.pubkey(), 3_000_000, 82, TOKEN),
+        I(TOKEN, u8(20) + u8(6) + bytes(me.pubkey()) + b'\0', [M(mint.pubkey(), False, True)]),
+        create(me.pubkey(), mine.pubkey(), 3_000_000, 165, TOKEN),
+        I(TOKEN, u8(18) + bytes(me.pubkey()), [M(mine.pubkey(), False, True), M(mint.pubkey(), False, False)]),
+        I(TOKEN, u8(7) + u64(1000), [M(mint.pubkey(), False, True), M(mine.pubkey(), False, True), M(me.pubkey(), True, False)])
+    ], [me, mint, mine])
+    return s.sign([transfer(me.pubkey(), mine.pubkey(), 5_000)], [me])
+
+
+@case
+def token_account_named(s, me):
+    """The same transfer, plus an empty transfer that names the token program"""
+    mint, mine = key('token_account_named mint'), key('token_account_named mine')
+    s.do([
+        create(me.pubkey(), mint.pubkey(), 3_000_000, 82, TOKEN),
+        I(TOKEN, u8(20) + u8(6) + bytes(me.pubkey()) + b'\0', [M(mint.pubkey(), False, True)]),
+        create(me.pubkey(), mine.pubkey(), 3_000_000, 165, TOKEN),
+        I(TOKEN, u8(18) + bytes(me.pubkey()), [M(mine.pubkey(), False, True), M(mint.pubkey(), False, False)]),
+        I(TOKEN, u8(7) + u64(1000), [M(mint.pubkey(), False, True), M(mine.pubkey(), False, True), M(me.pubkey(), True, False)])
+    ], [me, mint, mine])
+    return s.sign([transfer(me.pubkey(), mine.pubkey(), 5_000), I(SYS, u32(2) + u64(0), [M(me.pubkey(), True, True), M(me.pubkey(), False, True), M(TOKEN, False, False)])], [me])

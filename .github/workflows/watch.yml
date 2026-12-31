@@ -1,0 +1,34 @@
+name: watch
+# Once a day: is there a Surfpool release that was not compared yet? The report becomes an issue in this repository.
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Surfpool version, the newest by default
+permissions:
+  contents: read
+  issues: write
+concurrency: watch
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ASKED: ${{ inputs.version }}
+      SEED: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare a new release
+        run: |
+          set -euo pipefail
+          V=${ASKED:-$(gh api repos/solana-foundation/surfpool/releases/latest --jq .tag_name)}; V=${V#v}
+          [[ $V =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          T="Surfpool $V"
+          if [ -z "$ASKED" ] && gh issue list --state all --limit 200 --json title --jq '.[].title' | grep -Fxq "$T"; then echo "$T was compared already"; exit 0; fi
+          ./watch.sh "$V"
+          cat out/report.md >> "$GITHUB_STEP_SUMMARY"
+          gh issue create --title "$T" --body-file out/report.md

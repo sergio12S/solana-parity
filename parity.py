@@ -7,12 +7,14 @@ run (slots, blockhashes, signatures) is replaced before the comparison. Needs no
   parity.py                 run every case
   parity.py NAME ...        run some cases
   parity.py --all           also show what was found before
+  parity.py --slow          also run the cases that take minutes
   parity.py --json FILE     also write everything that was compared
 """
-import base64, json, os, re, struct, subprocess, sys, tempfile, time, urllib.request
+import base64, json, os, re, shlex, struct, subprocess, sys, tempfile, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from hashlib import sha256
+from itertools import combinations_with_replacement
 from solders.hash import Hash
 from solders.instruction import AccountMeta as M, Instruction as I
 from solders.keypair import Keypair
@@ -22,6 +24,7 @@ from solders.signature import Signature
 from solders.transaction import VersionedTransaction as T
 
 SIDES = {'agave': 18899, 'surfpool': 28899}
+PATIENCE = 120  # How many quarters of a second to wait for a transaction.
 SYS = P.from_string('11111111111111111111111111111111')
 CB = P.from_string('ComputeBudget111111111111111111111111111111')
 MEMO = P.from_string('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr')
@@ -91,9 +94,10 @@ def start():
         proc.kill()
         raise SystemExit(side + ' did not start')
 
-    surfpool = run('surfpool', os.environ.get('SURFPOOL', 'surfpool'), 'start', '--offline', '--no-tui', '--no-studio', '--no-deploy', '-p', '28899', '-w', '28900', '--tpu-quic-port', '0', '--log-level', 'none')
+    surfpool = run('surfpool', os.environ.get('SURFPOOL', 'surfpool'), 'start', '--offline', '--no-tui', '--no-studio', '--no-deploy', '-p', '28899', '-w', '28900', '--tpu-quic-port', '0', '--log-level', 'none',
+                   *shlex.split(os.environ.get('SURFPOOL_ARGS', '')))
     try:
-        agave = run('agave', os.environ.get('AGAVE', 'solana-test-validator'), '-r', '-q', '--ledger', home + '/ledger', '--rpc-port', '18899', '--faucet-port', '19900', '--gossip-port', '18001', '--dynamic-port-range', '18002-18040', '--bind-address', '127.0.0.1', *programs(home))
+        agave = run('agave', os.environ.get('AGAVE', 'solana-test-validator'), '-r', '-q', '--ledger', home + '/ledger', '--rpc-port', '18899', '--faucet-port', '19900', '--gossip-port', '18001', '--dynamic-port-range', '18002-18040', '--bind-address', '127.0.0.1', *shlex.split(os.environ.get('AGAVE_ARGS', '')), *programs(home))
     except SystemExit:
         surfpool.kill()
         raise
@@ -117,7 +121,7 @@ class Side:
         self.wait(sig)
 
     def wait(self, sig):
-        for _ in range(120):
+        for _ in range(PATIENCE):
             v = rpc(self.name, 'getSignatureStatuses', [[sig]]).get('result', {}).get('value', [None])[0]
             if v and v.get('confirmationStatus') in ('confirmed', 'finalized'):
                 return v
@@ -153,7 +157,10 @@ def case(f):
     return f
 
 
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cases.py')).read())
+# Every file of cases sees everything above and the helpers of the files before it.
+HERE = os.path.dirname(os.path.abspath(__file__))
+for file in ['cases.py', *sorted(f for f in os.listdir(HERE) if re.fullmatch(r'cases_\w+\.py', f))]:
+    exec(compile(open(os.path.join(HERE, file)).read(), file, 'exec'))
 
 
 # Run to run values, and two things that say more about the setup than about Surfpool: the size of loaded data
@@ -194,20 +201,27 @@ def ask(side, name):
     s = Side(side)
     payer = key(name)
     s.fund(payer.pubkey())
-    out = {}
-    tx = CASES[name](s, payer)
-    opts = {}
+    tx, opts = CASES[name](s, payer), {}
     if isinstance(tx, tuple):
         tx, opts = tx
+    if isinstance(tx, dict) and tx and all(isinstance(one, T) for one in tx.values()):  # Independent transactions with the same options.
+        return {label: observe_tx(s, one, opts) for label, one in tx.items()}
+    if isinstance(tx, dict):  # A case doing its own time-sensitive RPC sequence.
+        return tidy(tx, {}, rents(side))
+    return observe_tx(s, tx, opts)
+
+
+def observe_tx(s, tx, opts):
+    side, out = s.name, {}
     raw = enc(tx) if isinstance(tx, T) else tx
     names = {str(tx.message.recent_blockhash): '<blockhash>', str(tx.signatures[0]): '<signature>'} if isinstance(tx, T) else {}
     if not opts.get('no_simulation'):
-        out['simulate'] = rpc(side, 'simulateTransaction', [raw, {'encoding': 'base64', 'commitment': 'confirmed', 'sigVerify': opts.get('verify', False), 'replaceRecentBlockhash': opts.get('replace', False), 'innerInstructions': True}])
-    out['preflight'] = rpc(side, 'sendTransaction', [raw, {'encoding': 'base64', 'preflightCommitment': 'confirmed'}])
+        out['simulate'] = rpc(side, 'simulateTransaction', [raw, {'encoding': 'base64', 'commitment': 'confirmed', 'sigVerify': opts.get('verify', False), 'replaceRecentBlockhash': opts.get('replace', False), 'innerInstructions': True, **opts.get('simulation', {})}])
+    out['preflight'] = rpc(side, 'sendTransaction', [raw, {'encoding': 'base64', 'preflightCommitment': 'confirmed', **opts.get('send_config', {})}])
     if 'error' in out['preflight']:
         # The same transaction once more without the check, to see what the chain itself makes of it.
-        out['send'] = rpc(side, 'sendTransaction', [raw, {'encoding': 'base64', 'skipPreflight': True}])
-    sig = (out.get('send') or out['preflight']).get('result')
+        out['send'] = rpc(side, 'sendTransaction', [raw, {'encoding': 'base64', 'skipPreflight': True, **opts.get('send_config', {})}])
+    sig = str(tx.signatures[0]) if opts.get('check_signature') else (out.get('send') or out['preflight']).get('result')
     if sig:
         status = s.wait(sig) if not opts.get('never_lands') else (time.sleep(4), rpc(side, 'getSignatureStatuses', [[sig]])['result']['value'][0])[1]
         out['landed'] = bool(status)
@@ -217,8 +231,44 @@ def ask(side, name):
             out['transaction'] = {'meta': (t.get('result') or {}).get('meta'), 'version': (t.get('result') or {}).get('version')} if 'result' in t else t
     for a in opts.get('look', []):
         v = rpc(side, 'getAccountInfo', [str(a), {'encoding': 'base64', 'commitment': 'confirmed'}])
-        out['account ' + str(a)[:8]] = (v.get('result') or v).get('value') if 'result' in v else v
-    return tidy(out, names, rents(side))
+        account = (v.get('result') or v).get('value') if 'result' in v else v
+        if account and 'error' not in account and 'account_view' in opts:
+            account = opts['account_view'](a, account)
+        out['account ' + str(a)[:12]] = account  # Eight letters are the same for several sysvars.
+    if 'observe' in opts:
+        opts['observe'](s, sig if out.get('landed') else None, out)
+    if 'also' in opts:
+        out['also'] = opts['also'](s, tx, out)
+    return tidy(out, names, {**rents(side), **opts.get('rent', {})})
+
+
+@lru_cache
+def moves():
+    """By how much a number may differ, if it holds the rent of up to three accounts of the usual sizes."""
+    step = [Side('surfpool').rent(n) - Side('agave').rent(n) for n in (0, 82, 165, 170, 182, 200)]
+    return {sum(some) for n in range(4) for some in combinations_with_replacement([0, *step, *(-x for x in step)], n)}
+
+
+def unb58(text):
+    n = 0
+    for c in text:
+        n = n * 58 + '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'.index(c)
+    return bytes(len(text) - len(text.lstrip('1'))) + n.to_bytes((n.bit_length() + 7) // 8, 'big')
+
+
+def only_rent(path, a, b):
+    """The same, but for numbers that differ by exactly the difference of the two rents."""
+    if type(a) is int and type(b) is int:
+        return b - a in moves()
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    if path.endswith('].data'):  # CreateAccount: tag, lamports, size, owner
+        try:
+            a, b = unb58(a), unb58(b)
+        except ValueError:
+            return False
+        return len(a) == len(b) == 52 and a[:4] == b[:4] == bytes(4) and a[12:] == b[12:] and int.from_bytes(b[4:12], 'little') - int.from_bytes(a[4:12], 'little') in moves()
+    return re.sub(r'\d+', '#', a) == re.sub(r'\d+', '#', b) and all(int(y) - int(x) in moves() for x, y in zip(re.findall(r'\d+', a), re.findall(r'\d+', b)))
 
 
 # Reported by others already, so it is left out here.
@@ -231,12 +281,23 @@ KNOWN = {
 FOUND = [
     (1, 'an already processed transaction is simulated again', lambda n, p, a, b: n == 'sent_twice' and p.startswith('simulate.')),
     (2, 'broken compute budget instructions are not refused at the door', lambda n, p, a, b: n in ('limit_twice', 'budget_garbage') and p.split('.')[0] in ('landed', 'preflight', 'send', 'simulate')),
-    (3, 'a missing lookup table has another error code', lambda n, p, a, b: n == 'table_missing'),
-    (4, 'logs are appended to the error message of a failed preflight', lambda n, p, a, b: p == 'preflight.error.message' and str(b).startswith(str(a) + ': ') and ' log messages:' in str(b)),
+    (3, 'a missing lookup table has another error code', lambda n, p, a, b: n in ('table_missing', 'table_use_too_early', 'table_wrong_index', 'table_close_then_use_v0') and p.endswith(('error.code', 'error.message'))),
+    (4, 'logs are appended to the error message of a failed preflight', lambda n, p, a, b: p.split('.')[-3:] == ['preflight', 'error', 'message'] and str(b).startswith(str(a) + ': ') and ' log messages:' in str(b)),
     (5, '[] instead of null when nothing was executed', lambda n, p, a, b: a is None and b == [] and p.split('.')[-1] in ('innerInstructions', 'logMessages')),
     (6, 'uiAmount of zero tokens is 0.0 instead of null', lambda n, p, a, b: p.endswith('uiAmount') and a is None and b == 0),
     (7, 'skipPreflight refuses a wrong signature', lambda n, p, a, b: n == 'bad_signature' and p.split('.')[0] in ('landed', 'send')),
-    (0, 'the rent, inside the data of an instruction', lambda n, p, a, b: n == 'ata_create' and p.endswith('].data')),
+    (8, 'a program can be called in the slot of its deployment or upgrade', lambda n, p, a, b: n in ('loader_call_same_slot', 'loader_upgrade_same_slot')),
+    (9, 'deploy and call in one transaction is refused as a whole', lambda n, p, a, b: n == 'loader_call_now'),
+    (10, 'simulateTransaction ignores the encoding of the requested accounts', lambda n, p, a, b: n == 'tokens_simulation'),
+    (11, 'equal balances are ranked by index, not by address', lambda n, p, a, b: n in ('tokens_reads_zero', 'tokens_largest_tie')),
+    (12, 'token balances although no token program is named', lambda n, p, a, b: p.endswith(('preTokenBalances', 'postTokenBalances')) and a == [] and bool(b)),
+    (13, 'the history of staking never gets an entry', lambda n, p, a, b: n == 'native_sysvar_others' and 'SysvarStakeH' in p),
+    (0, 'on purpose: confirmed is final, as on mainnet with Alpenglow', lambda n, p, a, b: n in ('time_too_new', 'time_finalized_transaction', 'time_finalized_status', 'time_finalized_balance', 'time_finalized_slot') and 'A1pengvuM6' not in os.environ.get('SURFPOOL_ARGS', '')),
+    (0, 'on purpose: preflight sees one slot more', lambda n, p, a, b: n in ('table_create_confirmed_slot', 'table_close_too_early')),
+    (0, 'the test validator has no Fees sysvar, mainnet does', lambda n, p, a, b: n.startswith('native_sysvar') and 'SysvarFees' in p),
+    (0, 'only a log line differs', lambda n, p, a, b: n == 'loader_call_closed'),
+    (0, 'only the rent differs', lambda n, p, a, b: only_rent(p, a, b)),
+    (0, 'deriving an address costs a few units more or less', lambda n, p, a, b: n == 'table_create_wrong_bump' and (p.endswith(('unitsConsumed', 'UnitsConsumed')) or re.sub(r'\d+ of', '# of', str(a)) == re.sub(r'\d+ of', '# of', str(b)))),
     (0, 'only the wording differs', lambda n, p, a, b: n == 'too_long' and p.endswith('message')),
 ]
 number = lambda n, d: next((i for i, _, f in FOUND if f(n, *d)), None)
@@ -257,15 +318,19 @@ def main():
     args = sys.argv[1:]
     file = args.pop(args.index('--json') + 1) if '--json' in args else None
     all_of_it = '--all' in args
-    wanted = [a for a in args if not a.startswith('--')] or list(CASES)
+    named = [a for a in args if not a.startswith('--')]
+    wanted = named or [n for n in CASES if '--slow' in args or not getattr(CASES[n], 'slow', False)]
     if unknown := [n for n in wanted if n not in CASES]:
         raise SystemExit('no such case: ' + ', '.join(unknown))
     procs = start()
     v = rpc('surfpool', 'getVersion')['result']
     print('agave', rpc('agave', 'getVersion')['result']['solana-core'], '| surfpool', v['surfnet-version'], 'with solana', v['solana-core'], flush=True)
-    everything, bad, new = {}, 0, 0
+    everything, bad, new, seen = {}, 0, 0, set()
     try:
+        prepared = {}
         def both(name):
+            if name in prepared:
+                return prepared[name]
             got = {}
             for side in SIDES:
                 try:
@@ -274,24 +339,41 @@ def main():
                     got[side] = {'broke': f'{type(e).__name__}: {e}'}
             return got
 
+        # Run shared prerequisites once, before even a single named case starts.
+        for name in wanted:
+            probe = getattr(CASES[name], 'probe', None)
+            if probe and probe.__name__ not in prepared:
+                prepared[probe.__name__] = both(probe.__name__)
+                probe.select(prepared[probe.__name__])
+
         with ThreadPoolExecutor(int(os.environ.get('AT_ONCE', 8))) as pool:
             for name, got in zip(wanted, pool.map(both, wanted)):
-                found = [d for d in diff(got['agave'], got['surfpool']) if d[0].split('.')[-1] not in KNOWN]
+                compared = getattr(CASES[name], 'compare', diff)(got['agave'], got['surfpool'])
+                found = [d for d in (compared or ()) if d[0].split('.')[-1] not in KNOWN]
                 broke = any('broke' in v for v in got.values())
                 fresh = [d for d in found if number(name, d) is None]
                 everything[name] = {**got, 'differences': found}
                 bad += bool(found)
                 new += bool(fresh)
                 old = sorted({number(name, d) for d in found} - {None})
-                print(('BROKE   ' if broke else 'NEW     ' if fresh else 'known   ' if found else 'same    ') + name + ' — ' + (CASES[name].__doc__ or '').strip() + (f'  (found before: {", ".join(map(str, old))})' if old else ''), flush=True)
+                seen.update(old)
+                print(('BROKE   ' if broke else 'timing  ' if compared is None else 'NEW     ' if fresh else 'known   ' if found else 'same    ') + name + ' — ' + (CASES[name].__doc__ or '').strip() + (f'  (found before: {", ".join(map(str, old))})' if old else ''), flush=True)
+                for side, result in got.items():
+                    if 'timing' in result:
+                        print(f"    {side}: {result['timing']}", flush=True)
+                    elif 'attempts' in result and 'marker' in result:
+                        print(f"    {side}: attempts={result['attempts']} marker={result['marker']} err={result['err']}", flush=True)
                 for path, a, b in found if all_of_it else fresh:
                     print(f'    {path}\n      agave:    {json.dumps(a, ensure_ascii=False)[:420]}\n      surfpool: {json.dumps(b, ensure_ascii=False)[:420]}', flush=True)
     finally:
         for p in procs:
             p.kill()
     print(f'{len(wanted)} cases, {bad} differ, {new} with something new')
+    if not named and (gone := [f'{i} ({text})' for i, text, _ in FOUND if i and i not in seen]):
+        print('Not seen any more, maybe repaired: ' + ', '.join(gone))
     if file:
         json.dump(everything, open(file, 'w'), indent=1)
 
 
-main()
+if __name__ == '__main__':
+    main()
